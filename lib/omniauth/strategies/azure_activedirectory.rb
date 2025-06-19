@@ -84,7 +84,7 @@ module OmniAuth
             id_token_claims: @claims,
             id_token_header: @header
           },
-          tenant_info: (@tenant_provider&.respond_to?(:info) ? @tenant_provider.info(@claims) : nil)
+          tenant_info: tenant_info_for_claims
         }
       end
 
@@ -458,6 +458,16 @@ module OmniAuth
           'iss' => issuer,
           verify_aud: true,
           'aud' => client_id }
+      end
+
+      ##
+      # Returns tenant info from the tenant provider if available and configured.
+      #
+      # @return Hash, nil
+      def tenant_info_for_claims
+        return nil unless defined?(@tenant_provider) && @tenant_provider
+        return nil unless @tenant_provider.respond_to?(:info)
+        @tenant_provider.info(@claims)
       end
     end
   end
