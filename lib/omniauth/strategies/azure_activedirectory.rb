@@ -21,6 +21,7 @@
 #-------------------------------------------------------------------------------
 
 require 'jwt'
+require 'net/http'
 require 'omniauth'
 require 'openssl'
 require 'securerandom'
@@ -83,7 +84,7 @@ module OmniAuth
             id_token_claims: @claims,
             id_token_header: @header
           },
-          tenant_info: (@tenant_provider.info(@claims) if @tenant_provider.respond_to?(:info))
+          tenant_info: (@tenant_provider&.respond_to?(:info) ? @tenant_provider.info(@claims) : nil)
         }
       end
 
@@ -147,8 +148,9 @@ module OmniAuth
 
         @session_state = request.params['session_state']
 
-        unless @id_token = request.params['id_token'].presence
-          return [ 400, {}, ["no id_token given"] ]
+        @id_token = request.params['id_token']
+        unless @id_token && !@id_token.empty?
+          return [400, {}, ["no id_token given"]]
         end
 
         @code = request.params['code']
@@ -232,8 +234,13 @@ module OmniAuth
       #
       # @return Array[Hash]
       def fetch_signing_keys
-        response = JSON.parse(Net::HTTP.get(URI(signing_keys_url)))
-        response['keys']
+        uri = URI(signing_keys_url)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true if uri.scheme == 'https'
+        request = Net::HTTP::Get.new(uri.request_uri)
+        response = http.request(request)
+        parsed_response = JSON.parse(response.body)
+        parsed_response['keys']
       rescue JSON::ParserError
         raise StandardError, 'Unable to fetch AzureAD signing keys.'
       end
@@ -260,7 +267,12 @@ module OmniAuth
       #
       # @return Hash
       def fetch_openid_config
-        JSON.parse(Net::HTTP.get(URI(openid_config_url)))
+        uri = URI(openid_config_url)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true if uri.scheme == 'https'
+        request = Net::HTTP::Get.new(uri.request_uri)
+        response = http.request(request)
+        JSON.parse(response.body)
       rescue JSON::ParserError
         raise StandardError, 'Unable to fetch OpenId configuration for ' \
                              'AzureAD tenant.'

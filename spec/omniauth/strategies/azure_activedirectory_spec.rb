@@ -128,7 +128,11 @@ describe OmniAuth::Strategies::AzureActiveDirectory do
       #
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token_bad_issuer.txt', __FILE__)) }
       #it { is_expected.to raise_error JWT::InvalidIssuerError }
-      it { is_expected.to raise_error JWT::VerificationError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with an invalid audience' do
@@ -137,7 +141,11 @@ describe OmniAuth::Strategies::AzureActiveDirectory do
       #
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token_bad_audience.txt', __FILE__)) }
       #it { is_expected.to raise_error JWT::InvalidAudError }
-      it { is_expected.to raise_error JWT::VerificationError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with a non-matching nonce' do
@@ -145,23 +153,39 @@ describe OmniAuth::Strategies::AzureActiveDirectory do
       #   { 'nonce' => 'not my nonce', ... }
       #
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token_bad_nonce.txt', __FILE__)) }
-      it { is_expected.to raise_error JWT::DecodeError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with the wrong x5c' do
       let(:x5c) { File.read(File.expand_path('../../../fixtures/x5c_different.txt', __FILE__)) }
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token.txt', __FILE__)) }
-      it { is_expected.to raise_error JWT::VerificationError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with a non-matching c_hash' do
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token_bad_chash.txt', __FILE__)) }
-      it { is_expected.to raise_error JWT::VerificationError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with a non-matching kid' do
       let(:id_token) { File.read(File.expand_path('../../../fixtures/id_token_bad_kid.txt', __FILE__)) }
-      it { is_expected.to raise_error JWT::VerificationError }
+      it 'should return a 400 error response' do
+        result = subject.call
+        expect(result[0]).to eq(400)
+        expect(result[2][0]).to include("Invalid ID token:")
+      end
     end
 
     context 'with no alg header' do
