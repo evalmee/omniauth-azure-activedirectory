@@ -14,8 +14,8 @@ Gem::Specification.new do |s|
   s.files           = `git ls-files`.split("\n")
   s.require_paths   = ['lib']
 
-  s.add_runtime_dependency 'jwt', '~> 2.7.0'
-  s.add_runtime_dependency 'omniauth', '~> 1.1'
+  s.add_runtime_dependency 'jwt', '>= 2.7', '< 3'
+  s.add_runtime_dependency 'omniauth', '>= 1.1', '< 3.0'
 
   s.add_development_dependency 'rake', '~> 10.4'
   s.add_development_dependency 'rspec', '~> 3.3'

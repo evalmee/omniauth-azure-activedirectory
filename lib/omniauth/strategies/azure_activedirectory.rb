@@ -21,6 +21,7 @@
 #-------------------------------------------------------------------------------
 
 require 'jwt'
+require 'net/http'
 require 'omniauth'
 require 'openssl'
 require 'securerandom'
@@ -83,12 +84,28 @@ module OmniAuth
             id_token_claims: @claims,
             id_token_header: @header
           },
-          tenant_info: (@tenant_provider.info(@claims) if @tenant_provider.respond_to?(:info))
+          tenant_info: tenant_info_for_claims
         }
       end
 
       DEFAULT_RESPONSE_TYPE = 'code id_token'
       DEFAULT_RESPONSE_MODE = 'form_post'
+
+      # Claims that every Azure AD ID token carries. A token missing one of
+      # them is rejected instead of skipping the matching check.
+      REQUIRED_CLAIMS = %w(iss aud sub exp iat nbf).freeze
+
+      # Multi-tenant discovery documents (tenant "common" or "organizations")
+      # publish an issuer template containing this placeholder.
+      TENANT_ID_PLACEHOLDER = '{tenantid}'.freeze
+
+      NONCE_SESSION_KEY = 'omniauth-azure-activedirectory.nonce'.freeze
+
+      # The nonce is also kept in a dedicated cookie: the default form_post
+      # response is a cross-site POST, on which browsers do not send a
+      # SameSite=Lax session cookie (the Rails default since 6.1).
+      NONCE_COOKIE = 'omniauth_azure_activedirectory_nonce'.freeze
+      NONCE_COOKIE_MAX_AGE = 3600
 
       ##
       # Overridden method from OmniAuth::Strategy. This is called before
@@ -116,7 +133,7 @@ module OmniAuth
         if options.client_id.nil? || options.tenant.nil?
           [ 400, {}, ["Invalid Tenant"] ]
         else
-          redirect authorize_endpoint_url
+          with_nonce_cookie(redirect(authorize_endpoint_url))
         end
       end
 
@@ -125,6 +142,18 @@ module OmniAuth
       # the authentication process. It is called after the user enters
       # credentials at the authorization endpoint.
       def callback_phase
+        with_nonce_cookie(validate_callback || super)
+      end
+
+      private
+
+      ##
+      # Validates the callback parameters and the ID token. Returns the
+      # response to send when the callback is rejected, or nil once @claims
+      # is set and the callback can proceed.
+      #
+      # @return Array, nil
+      def validate_callback
         # invalid config would lead to failure in validate_and_parse_id_token
         # later anyway, so catch that here and fail in a defined manner
         if options.client_id.nil? || options.tenant.nil?
@@ -147,20 +176,18 @@ module OmniAuth
 
         @session_state = request.params['session_state']
 
-        unless @id_token = request.params['id_token'].presence
-          return [ 400, {}, ["no id_token given"] ]
+        @id_token = request.params['id_token']
+        unless @id_token && !@id_token.empty?
+          return [400, {}, ["no id_token given"]]
         end
 
         @code = request.params['code']
         @claims, @header = validate_and_parse_id_token(@id_token)
         validate_chash(@code, @claims, @header)
-        super
+        nil
       rescue JWT::VerificationError, JWT::DecodeError
         return [ 400, {}, ["Invalid ID token: #{$!}"] ]
       end
-
-      private
-
 
       ##
       # Constructs a one-time-use authorize_endpoint. This method will use
@@ -169,13 +196,14 @@ module OmniAuth
       # @return String
       def authorize_endpoint_url
         uri = URI(openid_config['authorization_endpoint'])
+        @issued_nonce = new_nonce
         params = {
           client_id: client_id,
           scope: "openid profile",
           redirect_uri: redirect_uri,
           response_mode: response_mode,
           response_type: response_type,
-          nonce: new_nonce
+          nonce: @issued_nonce
         }.to_a
         # preserve existing URL params
         if uri.query
@@ -220,7 +248,43 @@ module OmniAuth
       #
       # @return String
       def issuer
-        openid_config['issuer']
+        iss = openid_config['issuer']
+        return iss if iss.is_a?(String) && !iss.empty?
+        fail StandardError, 'No issuer in OpenId config response.'
+      end
+
+      ##
+      # Whether the discovery issuer is a multi-tenant template, as published
+      # for the "common" and "organizations" tenants.
+      #
+      # @return Boolean
+      def multi_tenant_issuer?
+        issuer.include?(TENANT_ID_PLACEHOLDER)
+      end
+
+      ##
+      # The issuer value handed to the JWT library. A multi-tenant template
+      # becomes a pattern accepting any tenant id; #validate_issuer_tenant
+      # then checks that the tenant in `iss` is the token's own `tid`.
+      #
+      # @return String, Regexp
+      def expected_issuer
+        return issuer unless multi_tenant_issuer?
+        prefix, suffix = issuer.split(TENANT_ID_PLACEHOLDER, 2)
+        /\A#{Regexp.escape(prefix)}[0-9a-fA-F-]{36}#{Regexp.escape(suffix)}\z/
+      end
+
+      ##
+      # For a multi-tenant issuer template, the token's issuer must be the
+      # template filled with the token's own tenant id.
+      #
+      # @param Hash claims
+      def validate_issuer_tenant(claims)
+        return unless multi_tenant_issuer?
+        expected = issuer.sub(TENANT_ID_PLACEHOLDER, claims['tid'].to_s)
+        return if claims['iss'] == expected
+        fail JWT::InvalidIssuerError,
+             "Invalid issuer. Expected #{expected}, received #{claims['iss']}"
       end
 
       ##
@@ -232,8 +296,13 @@ module OmniAuth
       #
       # @return Array[Hash]
       def fetch_signing_keys
-        response = JSON.parse(Net::HTTP.get(URI(signing_keys_url)))
-        response['keys']
+        uri = URI(signing_keys_url)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true if uri.scheme == 'https'
+        request = Net::HTTP::Get.new(uri.request_uri)
+        response = http.request(request)
+        parsed_response = JSON.parse(response.body)
+        parsed_response['keys']
       rescue JSON::ParserError
         raise StandardError, 'Unable to fetch AzureAD signing keys.'
       end
@@ -260,7 +329,12 @@ module OmniAuth
       #
       # @return Hash
       def fetch_openid_config
-        JSON.parse(Net::HTTP.get(URI(openid_config_url)))
+        uri = URI(openid_config_url)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = true if uri.scheme == 'https'
+        request = Net::HTTP::Get.new(uri.request_uri)
+        response = http.request(request)
+        JSON.parse(response.body)
       rescue JSON::ParserError
         raise StandardError, 'Unable to fetch OpenId configuration for ' \
                              'AzureAD tenant.'
@@ -269,11 +343,12 @@ module OmniAuth
       ##
       # Generates a new nonce for one time use. Stores it in the session so
       # multiple users don't share nonces. All nonces should be generated by
-      # this method.
+      # this method. Over HTTPS, #with_nonce_cookie also stores it in a
+      # dedicated cookie.
       #
       # @return String
       def new_nonce
-        session['omniauth-azure-activedirectory.nonce'] = SecureRandom.uuid
+        session[NONCE_SESSION_KEY] = SecureRandom.uuid
       end
 
       ##
@@ -299,7 +374,86 @@ module OmniAuth
       #
       # @return String
       def read_nonce
-        session.delete('omniauth-azure-activedirectory.nonce')
+        session.delete(NONCE_SESSION_KEY)
+      end
+
+      ##
+      # The nonce stored in the dedicated cookie, if the browser sent it. The
+      # cookie is expired by #with_nonce_cookie on the callback response.
+      #
+      # @return String, nil
+      def read_nonce_cookie
+        request.cookies[NONCE_COOKIE]
+      end
+
+      ##
+      # Whether the token's nonce matches a nonce issued to this browser.
+      # Both stores are always consumed. A token or a browser without a nonce
+      # never matches.
+      #
+      # @param String claimed_nonce
+      # @return Boolean
+      def nonce_matches?(claimed_nonce)
+        expected_nonces = [read_nonce, read_nonce_cookie]
+        return false unless claimed_nonce.is_a?(String) && !claimed_nonce.empty?
+        expected_nonces.any? do |expected|
+          expected.is_a?(String) && !expected.empty? &&
+            Rack::Utils.secure_compare(expected, claimed_nonce)
+        end
+      end
+
+      ##
+      # Adds the nonce cookie to a phase's response: it is set when this phase
+      # issued a nonce over HTTPS, and expired when the browser sent one back
+      # and no new nonce was issued.
+      #
+      # @param Array response a Rack response triple
+      # @return Array
+      def with_nonce_cookie(response)
+        cookie =
+          if @issued_nonce
+            nonce_cookie(@issued_nonce, NONCE_COOKIE_MAX_AGE) if request.ssl?
+          elsif request.cookies.key?(NONCE_COOKIE)
+            nonce_cookie('', 0)
+          end
+        return response unless cookie && response.is_a?(Array)
+
+        status, headers, body = response
+        headers = headers.dup if headers.frozen?
+        append_set_cookie_header(headers, cookie)
+        [status, headers, body]
+      end
+
+      ##
+      # SameSite=None lets the cookie travel with Azure's cross-site
+      # form_post; browsers require Secure alongside it.
+      #
+      # @return String
+      def nonce_cookie(value, max_age)
+        cookie = "#{NONCE_COOKIE}=#{value}; path=/; max-age=#{max_age}"
+        cookie += '; expires=Thu, 01 Jan 1970 00:00:00 GMT' if max_age.zero?
+        cookie + '; secure; httponly; samesite=none'
+      end
+
+      ##
+      # Appends a Set-Cookie value without dropping the ones already set,
+      # following the header conventions of Rack 2 (newline-separated
+      # string) and Rack 3 (lowercase key, array of values).
+      def append_set_cookie_header(headers, cookie)
+        rack3 = Gem::Version.new(Rack.release) >= Gem::Version.new('3')
+        key = headers.keys.find { |k| k.to_s.casecmp('set-cookie').zero? } ||
+              (rack3 ? 'set-cookie' : 'Set-Cookie')
+        existing = headers[key]
+        headers[key] =
+          if existing.nil? || existing.empty?
+            cookie
+          elsif existing.is_a?(Array)
+            existing + [cookie]
+          elsif rack3
+            [existing, cookie]
+          else
+            "#{existing}\n#{cookie}"
+          end
       end
 
       ##
@@ -397,7 +551,8 @@ module OmniAuth
               fail JWT::VerificationError, 'Key has no info for verification'
             end
           end
-        return jwt_claims, jwt_header if jwt_claims['nonce'] == read_nonce
+        validate_issuer_tenant(jwt_claims)
+        return jwt_claims, jwt_header if nonce_matches?(jwt_claims['nonce'])
         fail JWT::DecodeError, 'Returned nonce did not match.'
       end
 
@@ -436,6 +591,9 @@ module OmniAuth
       # are not handled by the JWT API and are checked manually in
       # #validate_and_parse_id_token.
       #
+      # The JWT library only reads symbol keys: with string keys, the issuer
+      # and audience checks are silently skipped.
+      #
       # @return Hash
       def verify_options
         { verify_expiration: true,
@@ -443,9 +601,20 @@ module OmniAuth
           verify_not_before: true,
           verify_iat: true,
           verify_iss: true,
-          'iss' => issuer,
+          iss: expected_issuer,
           verify_aud: true,
-          'aud' => client_id }
+          aud: client_id,
+          required_claims: REQUIRED_CLAIMS }
+      end
+
+      ##
+      # Returns tenant info from the tenant provider if available and configured.
+      #
+      # @return Hash, nil
+      def tenant_info_for_claims
+        return nil unless defined?(@tenant_provider) && @tenant_provider
+        return nil unless @tenant_provider.respond_to?(:info)
+        @tenant_provider.info(@claims)
       end
     end
   end
