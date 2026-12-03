@@ -22,6 +22,7 @@ As this is an unoficial fork, no actual Gems are released for any version.
 - a callback is rejected when neither the token nor the browser carries a nonce
 
 ### Changed
+- the `jwt` dependency is widened to `>= 2.7, < 3`
 - ID tokens must carry the `iss`, `aud`, `sub`, `exp`, `iat` and `nbf` claims
 - a discovery document without an `issuer` raises instead of skipping the
   issuer check
